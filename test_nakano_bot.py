@@ -187,14 +187,14 @@ def test_default_uses_three_distinct_models_and_researcher_first():
     assert DEFAULT[0] == b.RESEARCHER
 
 
-def test_trial_run_is_limited_to_three_questions(monkeypatch):
+def test_trial_run_is_limited_to_two_questions(monkeypatch):
     seen = {}
     async def fake(ids, armed, limit): seen.update(ids=ids, armed=armed, limit=limit); return 0
     monkeypatch.setattr(b, "run", fake)
     monkeypatch.setattr("sys.argv", ["nakano_bot.py", "--mode", "test"])
     monkeypatch.delenv("BOT_ARMED", raising=False)
     with pytest.raises(SystemExit) as e: b.main()
-    assert e.value.code == 0 and seen == {"ids": ["bot-testing-area"], "armed": False, "limit": 3}
+    assert e.value.code == 0 and seen == {"ids": ["bot-testing-area"], "armed": False, "limit": 2}
 
 
 def test_costly_research_skips_second_round_and_still_forecasts():
@@ -216,3 +216,13 @@ def test_search_reads_a_limited_amount():
     tools = {x["type"]: x["parameters"] for x in calls[0]["tools"]}
     assert tools["openrouter:web_search"]["max_characters"] == b.SEARCH_CHARS
     assert tools["openrouter:web_fetch"]["max_content_tokens"] == b.FETCH_TOKENS
+
+
+def test_open_bounds_are_explained_and_closed_bounds_are_not():
+    q = DateQuestion(upper_bound=datetime(2027, 5, 28, tzinfo=timezone.utc), lower_bound=datetime(2022, 5, 27, tzinfo=timezone.utc), open_upper_bound=True, open_lower_bound=False, **KW)
+    up, lo = b.NakanoBot(router=server({}))._create_upper_and_lower_bound_messages(q)
+    assert "ends at 2027-05-28, but" in up and "above 2027-05-28" in up and "not having happened" in up
+    assert lo.startswith("The outcome can not be lower than 2022-05-27")
+    q = NumericQuestion(upper_bound=100, lower_bound=0, open_upper_bound=False, open_lower_bound=True, unit_of_measure="USD", **KW)
+    up, lo = b.NakanoBot(router=server({}))._create_upper_and_lower_bound_messages(q)
+    assert up.startswith("The outcome can not be higher") and "ends at 0.0 USD, but" in lo and "below" in lo and "not having happened" not in lo

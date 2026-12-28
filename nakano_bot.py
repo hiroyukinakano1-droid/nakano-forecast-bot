@@ -6,8 +6,9 @@
      同じ会話の続きで自分も予測する（版0.1は1回調べて終わりだった）
   2. ほかのAIは、調べた記録を読んで予測する。まとめ方は単純平均
   3. 極端な確率を避ける（二択は2〜98%、選択肢は最低1%）
-  4. 費用の上限（1問・1回の実行・シーズン）。残高が読めなければ動かない
-  5. BOT_ARMED=true にするまで投稿しない（試運転）
+  4. 数値と日付の問題で、表示範囲の外もありうることをAIに明示する
+  5. 費用の上限（1問・1回の実行・シーズン）。残高が読めなければ動かない
+  6. BOT_ARMED=true にするまで投稿しない（試運転）
 """
 from __future__ import annotations
 
@@ -68,11 +69,11 @@ FORECAST_RESERVE = 0.5  # 調査で上限に達しても、予測だけは出せ
 PLATFORM = os.getenv("PLATFORM") or "metaculus"  # metaculus か mantic
 MAX_QUESTION = env_float("MAX_USD_PER_QUESTION", 0.6)
 MAX_RUN = env_float("MAX_USD_PER_RUN", 6.0)
-TEST_RUN_USD = 0.75  # 試運転1回の上限
+TEST_RUN_USD = 0.4  # 試運転1回の上限
 MAX_SEASON = env_float("MAX_USD_SEASON", 90.0)
 MIN_LEFT = env_float("MIN_USD_LEFT", 2.0)
 MAX_QUESTIONS = int(env_float("MAX_QUESTIONS_PER_RUN", 12))
-TEST_QUESTIONS = 3  # 練習場での試運転は3問だけ
+TEST_QUESTIONS = 2  # 練習場での試運転は2問だけ
 
 
 class BudgetError(RuntimeError):
@@ -310,6 +311,25 @@ Then write the complete corrected notes, replacing the earlier version."""
         # 調べ役が予測する時は、調べた会話の続きで答えさせる
         _history.set(self._talk.get(id(question), []) if model == RESEARCHER and FORECASTERS.index(model) == i else [])
         return await super()._make_prediction(question, research)
+
+    def _create_upper_and_lower_bound_messages(self, question):
+        """範囲の外もありうる時は、はっきり伝える（ひな形の文だと、答えが範囲の端に詰め込まれた）。"""
+        upper, lower = super()._create_upper_and_lower_bound_messages(question)
+
+        def outside(side: str, message: str, which: str) -> str:
+            edge = message.split(f"likely not {'higher' if side == 'above' else 'lower'} than ")[-1].rstrip(" .")
+            return (
+                f"The displayed range ends at {edge}, but outcomes {side} it are possible and valid"
+                + (" (for a date question this includes the event not having happened by then). " if isinstance(question, DateQuestion) else ". ")
+                + f"State your probability that the outcome is {side} {edge}, and make the percentiles agree with it: "
+                f"if that probability is 70%, then {which} must lie clearly {side} {edge}. Never stack percentiles at {edge}."
+            )
+
+        if question.open_upper_bound:
+            upper = outside("above", upper, "percentile 40 and all higher percentiles")
+        if question.open_lower_bound:
+            lower = outside("below", lower, "percentile 60 and all lower percentiles")
+        return upper, lower
 
     async def _forecast(self, prompt: str, parse):
         """予測を1つ得る。形式が崩れていたら1回だけ書き直させる。"""

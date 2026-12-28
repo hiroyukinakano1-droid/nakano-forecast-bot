@@ -46,15 +46,15 @@ def fetch(url: str, headers: dict | None = None) -> bytes:
 
 
 def yahoo(symbol: str) -> dict[date, tuple[float, float]]:
-    """日付 → (終値, 高値)"""
+    """日付 → (終値, 高値, 始値)。先物の月曜の始値は、日曜18時（ニューヨーク時間）の最初の取引"""
     raw = json.loads(fetch(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?range=12y&interval=1d"))
     r = raw["chart"]["result"][0]
     q = r["indicators"]["quote"][0]
     zone = ZoneInfo(r["meta"].get("exchangeTimezoneName") or "America/New_York")
     out = {}
-    for ts, c, h in zip(r["timestamp"], q["close"], q["high"]):
+    for ts, c, h, o in zip(r["timestamp"], q["close"], q["high"], q["open"]):
         if c is not None and c > 0:  # 原油は2020年4月にマイナスの日がある
-            out[datetime.fromtimestamp(ts, zone).date()] = (float(c), float(h if h is not None else c))
+            out[datetime.fromtimestamp(ts, zone).date()] = (float(c), float(h if h is not None else c), float(o) if o else None)
     return out
 
 
@@ -105,6 +105,16 @@ def workdays(a: date, b: date) -> int:
 
 
 # ---------------------------------------------------------------- 予測の分布
+def weekend_gap(data: "Data", symbol: str, asof: date, start: date) -> float:
+    """締切（日曜23時台）までに先物がすでに動いた分。月曜が休みで始値がなければ0"""
+    s, prev = data.get(symbol), latest(data.get(symbol), asof)
+    row = s.get(start)
+    if not symbol.endswith("=F") or not prev or not row or len(row) < 3 or not row[2]:
+        return 0.0
+    g = row[2] / prev - 1
+    return g if abs(g) < 0.2 else 0.0
+
+
 def ewma_vol(x: np.ndarray, half: float) -> float:
     w = 0.5 ** (np.arange(len(x))[::-1] / half)
     return math.sqrt(float((w * x**2).sum() / w.sum()))
@@ -178,13 +188,15 @@ def cdf_function(kind, data: Data, asof: date, start: date, end: date, params: d
     p = params[kind[0]]
     if kind[0] == "diff":
         s = scale_diff(data, kind[1], kind[2], asof, start, end, p)
+        c = p["gap"] * 100 * (weekend_gap(data, kind[1], asof, start) - weekend_gap(data, kind[2], asof, start))
         k = s / math.sqrt(p["df"] / (p["df"] - 2))
-        return lambda x: student.cdf(np.asarray(x) / k, p["df"])
+        return lambda x: student.cdf((np.asarray(x) - c) / k, p["df"])
     if kind[0] == "rate":
         c, s = scale_rate(data, asof, end, p)
         k = s / math.sqrt(p["df"] / (p["df"] - 2))
         return lambda x: student.cdf((np.asarray(x) - c) / k, p["df"])
     now, r, w, seen = vix_ratios(data, asof, start, end, p)
+    now *= math.exp(-p["gap"] * weekend_gap(data, "ES=F", asof, start))  # 株の先物が下がればVIXは上がる
     keep = np.argsort(-w)[:600]
     r, w = r[keep], w[keep] / w[keep].sum()
 
@@ -259,14 +271,14 @@ def gain(cdf, base, k) -> float:
 
 # ---------------------------------------------------------------- 設定を選ぶ（2025年まで）
 START = {
-    "diff": dict(half=30, long=0.25, imp=0.0, prem=0.9, earn=1.0, df=5),
+    "diff": dict(half=30, long=0.25, imp=0.0, prem=0.9, earn=1.0, df=5, gap=0.0),
     "rate": dict(half=30, long=0.25, imp=0.0, prem=0.9, df=6),
-    "vix": dict(near=0.2, trend=0.15, bw=0.04),
+    "vix": dict(near=0.2, trend=0.15, bw=0.04, gap=0.0),
 }
 CHOICES = {
-    "diff": dict(half=(10, 20, 40, 80), long=(0.0, 0.2, 0.4), imp=(0.0, 0.3, 0.6, 0.9), prem=(0.8, 0.9, 1.0), earn=(0.0, 0.7, 1.0), df=(4, 6, 10, 30)),
+    "diff": dict(half=(10, 20, 40, 80), long=(0.0, 0.2, 0.4), imp=(0.0, 0.3, 0.6, 0.9), prem=(0.8, 0.9, 1.0), earn=(0.0, 0.7, 1.0), df=(4, 6, 10, 30), gap=(0.0, 0.5, 1.0)),
     "rate": dict(half=(10, 20, 40, 80), long=(0.0, 0.2, 0.4), imp=(0.0, 0.3, 0.6, 0.9), prem=(0.8, 0.9, 1.0), df=(4, 6, 10, 30)),
-    "vix": dict(near=(0.1, 0.2, 0.35, 0.6), trend=(0.08, 0.15, 0.3, 1.0), bw=(0.02, 0.035, 0.05, 0.08)),
+    "vix": dict(near=(0.1, 0.2, 0.35, 0.6), trend=(0.08, 0.15, 0.3, 1.0), bw=(0.02, 0.035, 0.05, 0.08), gap=(0.0, 2.0, 4.0, 6.0)),
 }
 PAIRS = [("diff", "CL=F", "ES=F"), ("diff", "GC=F", "ES=F"), ("diff", "NQ=F", "ES=F"), ("diff", "NVDA", "AAPL"), ("diff", "NVDA", "MSFT")]
 
@@ -362,6 +374,12 @@ def last_community(q: dict) -> list[float] | None:
 def backtest(slugs: list[str], token: str) -> None:
     data = Data()
     params = tune(data)
+    print("週末の動きを使わない場合との差（2018〜2025年、1期間あたりの対数点）")
+    per, off = list(history(date(2018, 1, 1), date(2025, 12, 31))), {k: {**v, "gap": 0.0} for k, v in params.items() if "gap" in v}
+    for k in [*PAIRS[:3], ("vix",)]:
+        a, b = (loglik(k, data, x, per, {}) for x in (params, off))
+        d = np.array(a) - np.array(b)
+        print(f"   {'/'.join(k)}: {d.mean():+.4f}（標準誤差{d.std() / math.sqrt(len(d)):.4f}）")
     grand = []
     for slug in slugs:
         rows, skipped = [], {}
@@ -380,24 +398,25 @@ def backtest(slugs: list[str], token: str) -> None:
             ol, oh, bins = q["open_lower_bound"], q["open_upper_bound"], q.get("inbound_outcome_count") or s.get("inbound_outcome_count") or 200
             asof = close.date() - timedelta(days=0 if close.hour >= 17 else 1)
             cdf = to_cdf(cdf_function(kind, data, asof, *per, params), lo, hi, zero, ol, oh, bins)
-            mine = outcome(kind, data, *per)
+            mine = outcome(kind, data, *per) if per[1] < datetime.now(NY).date() else None
             if mine is None:
                 skipped["結果なし " + label] = 1
                 continue
             res = q.get("resolution") or str(mine)  # 公式の結果が見えない時は、値動きから計算した結果を使う
             k, base, cp = bucket(res, lo, hi, zero, bins), uniform_cdf(ol, oh, bins), last_community(q)
             g, c = gain(cdf, base, k), gain(cp, base, k) if cp and len(cp) == bins + 1 else None
-            rows.append((kind, g, c))
+            g0 = gain(to_cdf(cdf_function(kind, data, asof, *per, {**params, **off}), lo, hi, zero, ol, oh, bins), base, k)
+            rows.append((kind, g, c, g0))
             print(f"{slug} {'/'.join(kind)} {label[:24]} 締切{close:%m-%d %H時} 結果{mine:.2f} 範囲{lo:g}〜{hi:g} 中央{median(cdf, lo, hi, zero, bins):.2f} 幅{width80(cdf, lo, hi, zero, bins)} 点{g:+.0f} みんな{'—' if c is None else f'{c:+.0f}'}")
-        both = [(g, c) for _, g, c in rows if c is not None]
-        print(f"== {slug}: {len(rows)}問 一様との差 合計{sum(r[1] for r in rows):+.0f} / みんなとの差 {sum(g - c for g, c in both):+.0f}（{len(both)}問）")
-        for name in sorted({'/'.join(k) for k, _, _ in rows}):
-            r = [(g, c) for k, g, c in rows if '/'.join(k) == name]
+        both = [(g, c) for _, g, c, _ in rows if c is not None]
+        print(f"== {slug}: {len(rows)}問 一様との差 合計{sum(r[1] for r in rows):+.0f}（週末の動きなしなら{sum(r[3] for r in rows):+.0f}） / みんなとの差 {sum(g - c for g, c in both):+.0f}（{len(both)}問）")
+        for name in sorted({'/'.join(k) for k, *_ in rows}):
+            r = [(g, c) for k, g, c, _ in rows if '/'.join(k) == name]
             print(f"   {name}: {len(r)}問 平均{np.mean([g for g, _ in r]):+.1f} みんな{np.mean([c for _, c in r if c is not None]) if any(c is not None for _, c in r) else float('nan'):+.1f}")
-        inside = [g for _, g, _ in rows]
+        inside = [g for _, g, *_ in rows]
         print(f"   点の内訳: 最低{min(inside, default=0):+.0f} 最高{max(inside, default=0):+.0f}", "対象外:", sum(skipped.values()), "問")
         grand += rows
-    d = [g - c for _, g, c in grand if c is not None]
+    d = [g - c for _, g, c, _ in grand if c is not None]
     if d:
         print(f"全体: みんなとの差 1問平均{np.mean(d):+.2f}（標準誤差{np.std(d) / math.sqrt(len(d)):.2f}、{len(d)}問）")
     print("選んだ設定", json.dumps(params))

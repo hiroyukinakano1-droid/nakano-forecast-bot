@@ -14,7 +14,7 @@ def fake(symbol):
                 x = 0.98 * x + rng.normal(0, 0.05); out[d] = (4 + x, 0)
             elif symbol == "^MOVE": out[d] = (90.0, 90.0)
             else:
-                x += rng.normal(0, 0.015); out[d] = (100 * np.exp(x), 0)
+                o = x + rng.normal(0, 0.004); x = o + rng.normal(0, 0.015); out[d] = (100 * np.exp(x), 0, 100 * np.exp(o))
         d += timedelta(days=1)
     return out
 
@@ -55,7 +55,8 @@ def test_calibrated_on_simulated_prices():
     u = []
     for a, b in m.history(date(2018, 1, 1), date(2025, 12, 31)):
         k = ("diff", "CL=F", "ES=F")
-        u.append(float(m.cdf_function(k, DATA, a - timedelta(days=1), a, b, m.START)(m.outcome(k, DATA, a, b))))
+        normal = {**m.START, "diff": {**m.START["diff"], "df": 100}}  # 試験用の値動きは正規分布
+        u.append(float(m.cdf_function(k, DATA, a - timedelta(days=1), a, b, normal)(m.outcome(k, DATA, a, b))))
     assert 0.72 < np.mean([0.1 < x < 0.9 for x in u]) < 0.88
 
 def test_score_and_bucket():
@@ -67,3 +68,10 @@ def test_score_and_bucket():
 def test_earnings_period():
     assert m.earnings_share("NVDA", date(2026, 8, 24), date(2026, 9, 4)) > 0.5
     assert m.earnings_share("NVDA", date(2026, 7, 13), date(2026, 7, 24)) == 0
+
+def test_weekend_gap_moves_the_centre():
+    a, b, asof = date(2024, 5, 13), date(2024, 5, 24), date(2024, 5, 12)
+    k, p = ("diff", "CL=F", "ES=F"), {**m.START, "diff": {**m.START["diff"], "gap": 1.0}}
+    g = m.weekend_gap(DATA, "CL=F", asof, a) - m.weekend_gap(DATA, "ES=F", asof, a)
+    assert g != 0 and float(m.cdf_function(k, DATA, asof, a, b, p)(100 * g)) == pytest.approx(0.5)
+    assert m.weekend_gap(DATA, "NVDA", asof, a) == 0

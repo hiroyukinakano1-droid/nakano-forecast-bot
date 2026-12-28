@@ -75,3 +75,53 @@ def test_weekend_gap_moves_the_centre():
     g = m.weekend_gap(DATA, "CL=F", asof, a) - m.weekend_gap(DATA, "ES=F", asof, a)
     assert g != 0 and float(m.cdf_function(k, DATA, asof, a, b, p)(100 * g)) == pytest.approx(0.5)
     assert m.weekend_gap(DATA, "NVDA", asof, a) == 0
+
+
+# ---- 本番の動き（偽の大会で確かめる。通信はしない）
+from datetime import datetime, timezone
+NOW = datetime(2026, 7, 13, 3, 0, tzinfo=timezone.utc)  # ニューヨークの日曜23時
+
+def question(i, label="Jul 13 - Jul 24", **k):
+    return {"id": i, "label": label, "scheduled_close_time": "2026-07-13T04:00:00Z", "open_time": "2026-07-09T00:00:00Z", "resolution": None,
+            "scaling": {"range_min": -25, "range_max": 25, "zero_point": None}, "open_lower_bound": True, "open_upper_bound": True, **k}
+
+def run_live(monkeypatch, qs, armed, data=DATA, title="How much will Crude Oil Futures total price returns exceed S&P 500 Futures" + Q):
+    sent, slugs = [], []
+    def fake_questions(slug, token):
+        slugs.append(slug)
+        return [(title, q["label"], q) for q in qs]
+    monkeypatch.setattr(m, "questions", fake_questions)
+    monkeypatch.setattr(m, "send", lambda i, cdf, token: sent.append((i, cdf)))
+    d = m.Data(fake); d.cache = {**data.cache}
+    return m.live("t", armed, NOW, d, price=lambda s: None), sent, slugs
+
+def test_live_posts_only_when_armed(monkeypatch):
+    code, sent, slugs = run_live(monkeypatch, [question(1)], False)
+    assert code == 0 and not sent and slugs == ["market-pulse-26q3"]
+    code, sent, _ = run_live(monkeypatch, [question(1)], True)
+    assert code == 0 and [i for i, _ in sent] == [1] and m.valid(sent[0][1], True, True, 200)
+
+def test_live_skips_closed_unopened_and_unknown(monkeypatch):
+    qs = [question(1, scheduled_close_time="2026-07-13T02:00:00Z"), question(2, open_time="2026-07-14T00:00:00Z")]
+    assert run_live(monkeypatch, qs, True)[1] == []
+    assert run_live(monkeypatch, [question(3)], True, title="What will the first reported revenues be?")[:2] == (0, [])
+
+def test_live_refuses_wrong_period_and_stale_prices(monkeypatch):
+    code, sent, _ = run_live(monkeypatch, [question(1, label="Sep 21 - Oct 2")], True)
+    assert code == 1 and not sent
+    old = m.Data(fake); old.cache = {s: {d: v for d, v in fake(s).items() if d < date(2026, 6, 1)} for s in ("CL=F", "ES=F")}
+    code, sent, _ = run_live(monkeypatch, [question(1)], True, data=old)
+    assert code == 1 and not sent
+
+def test_due_rules():
+    far = "2026-07-16T04:00:00Z"
+    ts = lambda h: {"latest": {"start_time": NOW.timestamp() - h * 3600}}
+    assert m.due(question(1, scheduled_close_time=far), NOW)
+    assert not m.due(question(1, scheduled_close_time=far, my_forecasts=ts(3)), NOW)
+    assert m.due(question(1, scheduled_close_time=far, my_forecasts=ts(21)), NOW)
+    assert m.due(question(1, my_forecasts=ts(1)), NOW)
+
+def test_live_price_is_used_only_after_the_last_trading_day():
+    d = m.Data(fake); d.now = {"CL=F": 1.05 * m.latest(DATA.get("CL=F"), date(2026, 7, 12))}
+    assert m.weekend_gap(d, "CL=F", date(2026, 7, 12), date(2026, 7, 13)) == pytest.approx(0.05)
+    assert m.weekend_gap(d, "CL=F", date(2026, 7, 8), date(2026, 7, 13)) == 0

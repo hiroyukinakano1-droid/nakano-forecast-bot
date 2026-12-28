@@ -1,10 +1,11 @@
 """
-Market Pulse Challenge（Metaculus・3か月ごと）用の予測  版0.1  2026-12-28
+Market Pulse Challenge（Metaculus・3か月ごと）用の予測  版0.2  2026-12-28
 
 AIを使わず、値動きの幅だけから予測の分布を作る。方向は当てにいかない。
   - リターンの差と10年金利：直近の値動き（指数加重）と、市場が見込む変動率（VIXなど）を混ぜて幅を決める
   - VIXの最大値：今と近い水準だった過去の日から、その後の最大値の比を集める
-設定は2025年までの値動きだけで選び、2026年の実際の問題で答え合わせをする（--backtest）。投稿はしない。
+設定は2025年までの値動きだけで選び、2026年の実際の問題で答え合わせをした（--backtest）。
+投稿するのは MARKET_ARMED=true の時だけ。それ以外は予測を表示して終わる。
 """
 from __future__ import annotations
 
@@ -24,6 +25,13 @@ from scipy.stats import t as student
 
 NY = ZoneInfo("America/New_York")
 UA = {"User-Agent": "Mozilla/5.0"}
+SITE = "https://www.metaculus.com"
+# 2018〜2025年の値動きだけで選んだ設定（12月28日の --backtest の結果）
+TUNED = {
+    "diff": dict(half=10, long=0.4, imp=0.6, prem=0.9, earn=1.0, df=6, gap=0.5),
+    "rate": dict(half=10, long=0.4, imp=0.9, prem=1.0, df=10),
+    "vix": dict(near=0.6, trend=0.08, bw=0.05, gap=2.0),
+}
 SYMBOL = {
     "gold futures": "GC=F", "s&p 500 futures": "ES=F", "crude oil futures": "CL=F", "nasdaq-100 futures": "NQ=F",
     "nvidia": "NVDA", "apple": "AAPL", "microsoft": "MSFT",
@@ -53,14 +61,16 @@ def yahoo(symbol: str) -> dict[date, tuple[float, float]]:
     zone = ZoneInfo(r["meta"].get("exchangeTimezoneName") or "America/New_York")
     out = {}
     for ts, c, h, o in zip(r["timestamp"], q["close"], q["high"], q["open"]):
-        if c is not None and c > 0:  # 原油は2020年4月にマイナスの日がある
-            out[datetime.fromtimestamp(ts, zone).date()] = (float(c), float(h if h is not None else c), float(o) if o else None)
+        day = datetime.fromtimestamp(ts, zone).date()
+        if c is not None and c > 0 and day.weekday() < 5:  # 原油は2020年4月にマイナスの日がある
+            out[day] = (float(c), float(h if h is not None else c), float(o) if o else None)
     return out
 
 
 class Data:
     def __init__(self, loader=yahoo):
         self.loader, self.cache = loader, {}
+        self.now: dict[str, float] = {}  # 本番で使う、先物の今の値段
 
     def get(self, symbol: str) -> dict[date, tuple[float, float]]:
         if symbol not in self.cache:
@@ -108,10 +118,13 @@ def workdays(a: date, b: date) -> int:
 def weekend_gap(data: "Data", symbol: str, asof: date, start: date) -> float:
     """締切（日曜23時台）までに先物がすでに動いた分。月曜が休みで始値がなければ0"""
     s, prev = data.get(symbol), latest(data.get(symbol), asof)
-    row = s.get(start)
-    if not symbol.endswith("=F") or not prev or not row or len(row) < 3 or not row[2]:
+    if not symbol.endswith("=F") or not prev or workdays(asof + timedelta(days=1), start - timedelta(days=1)) > 0:
         return 0.0
-    g = row[2] / prev - 1
+    row = s.get(start) or ()
+    price = data.now.get(symbol) or (row[2] if len(row) > 2 else None)
+    if not price:
+        return 0.0
+    g = price / prev - 1
     return g if abs(g) < 0.2 else 0.0
 
 
@@ -346,10 +359,17 @@ def tune(data: Data, first=date(2018, 1, 1), last=date(2025, 12, 31)) -> dict:
 
 
 # ---------------------------------------------------------------- 実際の問題で答え合わせ
+def current_price(symbol: str) -> float | None:
+    """先物の今の値段。90分より古ければ使わない"""
+    m = json.loads(fetch(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?range=1d&interval=5m"))["chart"]["result"][0]["meta"]
+    fresh = datetime.now(timezone.utc).timestamp() - m["regularMarketTime"] < 90 * 60
+    return float(m["regularMarketPrice"]) if fresh else None
+
+
 def posts(slug: str, token: str) -> list[dict]:
     out, offset = [], 0
     while True:
-        j = json.loads(fetch(f"https://www.metaculus.com/api/posts/?tournaments={slug}&limit=50&offset={offset}&with_cp=true",
+        j = json.loads(fetch(f"{SITE}/api/posts/?tournaments={slug}&limit=50&offset={offset}&with_cp=true",
                              {**UA, "Authorization": f"Token {token}", "Accept": "application/json"}))
         out += j["results"]
         offset += 50
@@ -422,7 +442,86 @@ def backtest(slugs: list[str], token: str) -> None:
     print("選んだ設定", json.dumps(params))
 
 
+# ---------------------------------------------------------------- 本番
+def when(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def due(q: dict, now: datetime) -> bool:
+    """採点は締切時点の予測だけ。初回と、1日1回と、締切前6時間は毎回出し直す"""
+    if when(q["scheduled_close_time"]) <= now or q.get("open_time") and when(q["open_time"]) > now or q.get("resolution"):
+        return False
+    mine = ((q.get("my_forecasts") or {}).get("latest") or {}).get("start_time")
+    if not mine or when(q["scheduled_close_time"]) - now < timedelta(hours=6):
+        return True
+    last = datetime.fromtimestamp(mine, timezone.utc) if isinstance(mine, (int, float)) else when(mine)
+    return now - last > timedelta(hours=20)
+
+
+def valid(cdf: list[float], open_lo: bool, open_hi: bool, bins: int) -> bool:
+    d = np.diff(cdf)
+    ends = (cdf[0] >= 0.001 - 1e-9 if open_lo else abs(cdf[0]) < 1e-9) and (cdf[-1] <= 0.999 + 1e-9 if open_hi else abs(cdf[-1] - 1) < 1e-9)
+    return bool(len(cdf) == bins + 1 and np.isfinite(cdf).all() and d.min() >= 0.01 / bins * 0.999 and d.max() <= 0.2 * 200 / bins and ends)
+
+
+def send(question_id: int, cdf: list[float], token: str) -> None:
+    body = json.dumps([{"question": question_id, "continuous_cdf": cdf, "probability_yes": None, "probability_yes_per_category": None}]).encode()
+    req = urllib.request.Request(f"{SITE}/api/questions/forecast/", data=body, method="POST",
+                                 headers={**UA, "Authorization": f"Token {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        r.read()
+
+
+def live(token: str, armed: bool, now: datetime | None = None, data: Data | None = None, price=current_price) -> int:
+    now = now or datetime.now(timezone.utc)
+    ny = now.astimezone(NY)
+    slug = f"market-pulse-{ny:%y}q{(ny.month - 1) // 3 + 1}"
+    asof = ny.date() - timedelta(days=0 if ny.hour >= 17 else 1)
+    data, sent, bad, other = data or Data(), 0, 0, 0
+    for symbol in IMPLIED:
+        try:
+            if v := price(symbol):
+                data.now[symbol] = v
+        except Exception as e:
+            print("今の値段を取得できず:", symbol, type(e).__name__)
+    for title, label, q in questions(slug, token):
+        kind = kind_of(title)
+        if not kind:
+            other += 1
+            continue
+        if not due(q, now):
+            continue
+        name = f"{'/'.join(kind)} {label}"
+        try:
+            per = period_of(label, when(q["scheduled_close_time"]).astimezone(NY).date())
+            if not per or not -1 <= (per[0] - when(q["scheduled_close_time"]).astimezone(NY).date()).days <= 4:
+                raise ValueError(f"期間を読めない: {label}")
+            for symbol in {"diff": kind[1:], "rate": ("^TNX",), "vix": ("^VIX",)}[kind[0]]:
+                newest = max((d for d in data.get(symbol) if d <= asof), default=date.min)
+                if (asof - newest).days > 5:
+                    raise ValueError(f"値動きが古い: {symbol} {newest}")
+            s = q["scaling"]
+            bins = q.get("inbound_outcome_count") or s.get("inbound_outcome_count") or 200
+            args = s["range_min"], s["range_max"], s.get("zero_point")
+            cdf = to_cdf(cdf_function(kind, data, asof, *per, TUNED), *args, q["open_lower_bound"], q["open_upper_bound"], bins)
+            if not valid(cdf, q["open_lower_bound"], q["open_upper_bound"], bins):
+                raise ValueError("分布が公式の決まりに合わない")
+            if armed:
+                send(q["id"], cdf, token)
+            sent += 1
+            print(f"{'投稿' if armed else '試し'} {name} 中央{median(cdf, *args, bins):.2f} 80%の幅{width80(cdf, *args, bins)}")
+        except Exception as e:
+            bad += 1
+            print("失敗:", name, type(e).__name__, str(e)[:200])
+    print(json.dumps({"大会": slug, "投稿": armed, "予測": sent, "失敗": bad, "対象外の問題": other}, ensure_ascii=False))
+    return 1 if bad else 0
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backtest", default="market-pulse-26q1,market-pulse-26q2,market-pulse-26q3,market-pulse-26q4")
-    backtest(ap.parse_args().backtest.split(","), os.environ["METACULUS_TOKEN"])
+    ap.add_argument("--backtest", nargs="?", const="market-pulse-26q1,market-pulse-26q2,market-pulse-26q3,market-pulse-26q4")
+    a = ap.parse_args()
+    if a.backtest:
+        backtest(a.backtest.split(","), os.environ["METACULUS_TOKEN"])
+    else:
+        raise SystemExit(live(os.environ["METACULUS_TOKEN"], os.getenv("MARKET_ARMED", "").lower() == "true"))

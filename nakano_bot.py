@@ -67,6 +67,7 @@ MAX_RUN = env_float("MAX_USD_PER_RUN", 6.0)
 MAX_SEASON = env_float("MAX_USD_SEASON", 90.0)
 MIN_LEFT = env_float("MIN_USD_LEFT", 2.0)
 MAX_QUESTIONS = int(env_float("MAX_QUESTIONS_PER_RUN", 12))
+TEST_QUESTIONS = 3  # 練習場での試運転は3問だけ
 
 
 class BudgetError(RuntimeError):
@@ -353,7 +354,7 @@ def pick(questions: list, limit: int) -> list:
     return sorted(todo, key=lambda q: q.close_time or far)[:limit]
 
 
-async def run(tournaments: list[str], armed: bool) -> int:
+async def run(tournaments: list[str], armed: bool, limit: int = MAX_QUESTIONS) -> int:
     router = Router()
     await router.check_budget()
     mantic = PLATFORM == "mantic"
@@ -364,7 +365,7 @@ async def run(tournaments: list[str], armed: bool) -> int:
         got = await asyncio.to_thread(client.get_all_open_questions_from_tournament, int(t) if t.isdigit() else t)
         log.info("%s: 受付中 %d問", t, len(got))
         questions += got
-    todo = pick(questions, MAX_QUESTIONS)
+    todo = pick(questions, limit)
     reports = await bot.forecast_questions(todo, return_exceptions=True)
     ok = [r for r in reports if isinstance(r, ForecastReport)]
     bad = [r for r in reports if isinstance(r, BaseException)]
@@ -384,14 +385,15 @@ def main() -> None:
         if not os.getenv(k) or os.getenv(k) == "REPLACE_ME":
             sys.exit(f"{k} が未設定です")
     armed = os.getenv("BOT_ARMED", "").lower() == "true"
+    limit = MAX_QUESTIONS
     if a.mode == "test" and PLATFORM == "metaculus":
-        ids = ["bot-testing-area"]
+        ids, limit = ["bot-testing-area"], TEST_QUESTIONS
     else:
         ids = env_list("TOURNAMENTS", "" if PLATFORM == "mantic" else "minibench")
         if not ids:
             sys.exit("TOURNAMENTS に大会の名前を入れてください")
     try:
-        sys.exit(asyncio.run(run(ids, armed)))
+        sys.exit(asyncio.run(run(ids, armed, limit)))
     except BudgetError as e:
         sys.exit(f"停止: {e}")
 

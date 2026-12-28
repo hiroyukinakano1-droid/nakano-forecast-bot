@@ -98,7 +98,7 @@ def test_pick_order_and_skip():
 @pytest.mark.parametrize("env,want", [("", False), ("true", True)])
 def test_publish_only_when_armed(monkeypatch, env, want):
     seen = {}
-    async def fake(ids, armed): seen["a"] = armed; return 0
+    async def fake(ids, armed, *_): seen["a"] = armed; return 0
     monkeypatch.setattr(b, "run", fake); monkeypatch.setenv("BOT_ARMED", env); monkeypatch.setattr("sys.argv", ["x"])
     with pytest.raises(SystemExit): b.main()
     assert seen["a"] is want
@@ -185,3 +185,13 @@ def test_end_to_end(monkeypatch, platform):
 def test_default_uses_three_distinct_models_and_researcher_first():
     assert len(DEFAULT) == len(set(DEFAULT)) == 3
     assert DEFAULT[0] == b.RESEARCHER
+
+
+def test_trial_run_is_limited_to_three_questions(monkeypatch):
+    seen = {}
+    async def fake(ids, armed, limit): seen.update(ids=ids, armed=armed, limit=limit); return 0
+    monkeypatch.setattr(b, "run", fake)
+    monkeypatch.setattr("sys.argv", ["nakano_bot.py", "--mode", "test"])
+    monkeypatch.delenv("BOT_ARMED", raising=False)
+    with pytest.raises(SystemExit) as e: b.main()
+    assert e.value.code == 0 and seen == {"ids": ["bot-testing-area"], "armed": False, "limit": 3}

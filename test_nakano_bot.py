@@ -195,3 +195,16 @@ def test_trial_run_is_limited_to_three_questions(monkeypatch):
     monkeypatch.delenv("BOT_ARMED", raising=False)
     with pytest.raises(SystemExit) as e: b.main()
     assert e.value.code == 0 and seen == {"ids": ["bot-testing-area"], "armed": False, "limit": 3}
+
+
+def test_costly_research_skips_second_round_and_still_forecasts():
+    calls = []
+    rep, r = ask(BinaryQuestion(**KW), {"search": "n", **{m: "Probability: 30%" for m in b.FORECASTERS}}, cost=0.35, calls=calls)
+    assert rep.prediction == pytest.approx(0.3)
+    assert sum("tools" in c for c in calls) == 1 and r.run_usd == pytest.approx(1.4)
+
+
+def test_second_round_uses_half_the_tool_calls():
+    calls = []
+    ask(BinaryQuestion(**KW), {"search": "n", **{m: "Probability: 30%" for m in b.FORECASTERS}}, calls=calls)
+    assert [c["max_tool_calls"] for c in calls if "tools" in c] == [b.MAX_TOOL_CALLS, b.MAX_TOOL_CALLS // 2]

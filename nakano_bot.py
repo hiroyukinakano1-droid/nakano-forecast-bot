@@ -60,10 +60,14 @@ def env_list(name: str, default: str) -> list[str]:
 FORECASTERS = env_list("FORECASTERS", "google/gemini-helium,anthropic/claude-opus-5.6,openai/gpt-6.1-terra")
 RESEARCHER = os.getenv("RESEARCHER") or "google/gemini-helium"  # FORECASTERSにあれば調べた会話の続きで予測する
 RESEARCH_ROUNDS = int(env_float("RESEARCH_ROUNDS", 2))
-MAX_TOOL_CALLS = int(env_float("MAX_TOOL_CALLS", 12))  # 1巡で使える検索と閲覧の合計
+MAX_TOOL_CALLS = int(env_float("MAX_TOOL_CALLS", 8))  # 1巡目で使える検索と閲覧の合計（2巡目は半分）
+FETCH_TOKENS = int(env_float("FETCH_TOKENS", 5000))  # 1ページから読む量。調べるたびに読み直すので、費用に一番効く
+MAX_RESEARCH = env_float("MAX_USD_RESEARCH", 0.25)  # ここまで使ったら2巡目の調査はしない
+FORECAST_RESERVE = 0.5  # 調査で上限に達しても、予測だけは出せるように残す枠
 PLATFORM = os.getenv("PLATFORM") or "metaculus"  # metaculus か mantic
 MAX_QUESTION = env_float("MAX_USD_PER_QUESTION", 1.0)
 MAX_RUN = env_float("MAX_USD_PER_RUN", 6.0)
+TEST_RUN_USD = 2.0  # 試運転1回の上限
 MAX_SEASON = env_float("MAX_USD_SEASON", 90.0)
 MIN_LEFT = env_float("MIN_USD_LEFT", 2.0)
 MAX_QUESTIONS = int(env_float("MAX_QUESTIONS_PER_RUN", 12))
@@ -81,6 +85,7 @@ class Router:
         self.key = os.getenv("OPENROUTER_API_KEY", "")
         self.transport = transport
         self.run_usd = 0.0
+        self.max_run = MAX_RUN
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -101,10 +106,10 @@ class Router:
             raise BudgetError(f"残高不足（残り{left:.2f}ドル）")
         log.info("利用額 %.2fドル / 残り %s", used, left)
 
-    async def ask(self, model: str, prompt: str | list[dict], spent: list[float], search: bool = False) -> str:
-        if self.run_usd >= MAX_RUN:
+    async def ask(self, model: str, prompt: str | list[dict], spent: list[float], search: bool = False, tool_calls: int = MAX_TOOL_CALLS) -> str:
+        if self.run_usd >= self.max_run:
             raise BudgetError("この実行の費用上限に到達")
-        if sum(spent) >= MAX_QUESTION:
+        if sum(spent) >= MAX_QUESTION + (0 if search else FORECAST_RESERVE):
             raise BudgetError("この問題の費用上限に到達")
         body: dict = {
             "model": model,
@@ -114,10 +119,10 @@ class Router:
         }
         if search:
             body["tools"] = [
-                {"type": "openrouter:web_search", "parameters": {"engine": "exa", "max_results": 6}},
-                {"type": "openrouter:web_fetch", "parameters": {"engine": "exa", "max_content_tokens": 12000}},
+                {"type": "openrouter:web_search", "parameters": {"engine": "exa", "max_results": 5}},
+                {"type": "openrouter:web_fetch", "parameters": {"engine": "exa", "max_content_tokens": FETCH_TOKENS}},
             ]
-            body["max_tool_calls"] = MAX_TOOL_CALLS
+            body["max_tool_calls"] = tool_calls
         last: Exception | None = None
         for attempt in range(3):
             try:
@@ -130,6 +135,8 @@ class Router:
                 cost = float((d.get("usage") or {}).get("cost") or 0)
                 self.run_usd += cost
                 spent.append(cost)
+                use = d.get("usage") or {}
+                log.info("内訳 %s %s %.3fドル 入力%s 出力%s", "調査" if search else "予測", model, cost, use.get("prompt_tokens"), use.get("completion_tokens"))
                 text = d["choices"][0]["message"].get("content") or ""
                 if not text.strip():
                     raise ValueError("空の返答")
@@ -274,10 +281,12 @@ Then write the complete corrected notes, replacing the earlier version."""
         notes = ""
         async with self._concurrency_limiter:
             for i in range(max(1, RESEARCH_ROUNDS)):
+                if i and sum(_spent.get()) >= MAX_RESEARCH:
+                    break
                 if i:
                     talk.append({"role": "user", "content": again})
                 try:
-                    notes = await self.router.ask(RESEARCHER, talk, _spent.get(), search=True)
+                    notes = await self.router.ask(RESEARCHER, talk, _spent.get(), search=True, tool_calls=max(1, MAX_TOOL_CALLS // (2 if i else 1)))
                 except (BudgetError, RuntimeError) as e:
                     if not notes:
                         raise
@@ -366,10 +375,15 @@ async def run(tournaments: list[str], armed: bool, limit: int = MAX_QUESTIONS) -
         log.info("%s: 受付中 %d問", t, len(got))
         questions += got
     todo = pick(questions, limit)
+    if limit == TEST_QUESTIONS:
+        router.max_run = min(router.max_run, TEST_RUN_USD)
     reports = await bot.forecast_questions(todo, return_exceptions=True)
     ok = [r for r in reports if isinstance(r, ForecastReport)]
     bad = [r for r in reports if isinstance(r, BaseException)]
     print(json.dumps({"投稿": armed, "対象": len(todo), "成功": len(ok), "失敗": len(bad), "費用ドル": round(router.run_usd, 3)}, ensure_ascii=False))
+    if not armed:
+        for r in ok:
+            print("予測:", r.question.question_text[:90], "→", str(r.prediction)[:200])
     for e in bad:
         print("失敗:", str(e)[:300])
     return 1 if bad else 0  # 失敗があれば実行を失敗扱いにし、GitHubから通知させる

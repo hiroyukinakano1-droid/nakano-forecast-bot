@@ -1,0 +1,22 @@
+name: Market Pulse 検証
+
+# 過去の問題で答え合わせをするだけ。投稿はしない。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy==2.2.6 scipy==1.15.3
+      - run: python -u market_pulse.py
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}

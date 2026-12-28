@@ -1,0 +1,47 @@
+name: 予測ロボット
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test=練習場 / tournament=大会"
+        type: choice
+        options: [test, tournament]
+        default: test
+  schedule:
+    - cron: "7,27,47 * * * *" # 20分ごと。GitHubの定期実行は間引かれることがあるので、受付3時間に対して多めに回す
+
+concurrency:
+  group: nakano-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    # 変数 BOT_ARMED が true になるまで、定期実行はしない
+    if: github.event_name == 'workflow_dispatch' || vars.BOT_ARMED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - run: uv sync --locked
+      - run: uv run python nakano_bot.py --mode "$MODE"
+        env:
+          MODE: ${{ inputs.mode || 'tournament' }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          BOT_ARMED: ${{ vars.BOT_ARMED }}
+          TOURNAMENTS: ${{ vars.TOURNAMENTS }}
+          FORECASTERS: ${{ vars.FORECASTERS }}
+          RESEARCHER: ${{ vars.RESEARCHER }}
+          MAX_USD_SEASON: ${{ vars.MAX_USD_SEASON }}
+          RESEARCH_ROUNDS: ${{ vars.RESEARCH_ROUNDS }}
+          MAX_TOOL_CALLS: ${{ vars.MAX_TOOL_CALLS }}

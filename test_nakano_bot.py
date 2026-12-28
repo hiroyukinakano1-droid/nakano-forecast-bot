@@ -4,7 +4,7 @@ os.environ.setdefault("OPENROUTER_API_KEY", "x"); os.environ.setdefault("METACUL
 import httpx, pytest
 import nakano_bot as b
 DEFAULT = list(b.FORECASTERS)
-b.FORECASTERS[:] = ["anthropic/claude-opus-5.6", "openai/gpt-6.3-astra", "google/gemini-helium"]
+b.FORECASTERS[:] = ["anthropic/claude-opus-5.6", "openai/gpt-6.3-astra", "google/gemini-3.8-flash"]
 from forecasting_tools import BinaryQuestion, DateQuestion, MultipleChoiceQuestion, NumericQuestion
 
 NOW = datetime.now(timezone.utc)
@@ -208,3 +208,11 @@ def test_second_round_uses_half_the_tool_calls():
     calls = []
     ask(BinaryQuestion(**KW), {"search": "n", **{m: "Probability: 30%" for m in b.FORECASTERS}}, calls=calls)
     assert [c["max_tool_calls"] for c in calls if "tools" in c] == [b.MAX_TOOL_CALLS, b.MAX_TOOL_CALLS // 2]
+
+
+def test_search_reads_a_limited_amount():
+    calls = []
+    ask(BinaryQuestion(**KW), {"search": "n", **{m: "Probability: 30%" for m in b.FORECASTERS}}, calls=calls)
+    tools = {x["type"]: x["parameters"] for x in calls[0]["tools"]}
+    assert tools["openrouter:web_search"]["max_characters"] == b.SEARCH_CHARS
+    assert tools["openrouter:web_fetch"]["max_content_tokens"] == b.FETCH_TOKENS

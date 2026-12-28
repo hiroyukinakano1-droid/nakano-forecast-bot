@@ -1,5 +1,5 @@
 """
-予測ロボット（Metaculus FutureEval / MiniBench 用）  版0.2  2026-12-28
+予測ロボット（Metaculus FutureEval / MiniBench 用）  版0.5  2026-12-28
 
 公式ひな形 main.py の問いかけ文と投稿処理を使い、次だけを差し替える。
   1. 調べ役のAIが、検索とページ閲覧を自分で繰り返す。足りない点をもう一度調べ、
@@ -57,17 +57,18 @@ def env_list(name: str, default: str) -> list[str]:
     return [x.strip() for x in (os.getenv(name) or default).split(",") if x.strip()]
 
 
-FORECASTERS = env_list("FORECASTERS", "google/gemini-helium,anthropic/claude-opus-5.6,openai/gpt-6.1-terra")
-RESEARCHER = os.getenv("RESEARCHER") or "google/gemini-helium"  # FORECASTERSにあれば調べた会話の続きで予測する
+FORECASTERS = env_list("FORECASTERS", "google/gemini-3.8-flash,anthropic/claude-opus-5.6,openai/gpt-6.1-terra")
+RESEARCHER = os.getenv("RESEARCHER") or "google/gemini-3.8-flash"  # FORECASTERSにあれば調べた会話の続きで予測する
 RESEARCH_ROUNDS = int(env_float("RESEARCH_ROUNDS", 2))
 MAX_TOOL_CALLS = int(env_float("MAX_TOOL_CALLS", 8))  # 1巡目で使える検索と閲覧の合計（2巡目は半分）
-FETCH_TOKENS = int(env_float("FETCH_TOKENS", 5000))  # 1ページから読む量。調べるたびに読み直すので、費用に一番効く
-MAX_RESEARCH = env_float("MAX_USD_RESEARCH", 0.25)  # ここまで使ったら2巡目の調査はしない
+FETCH_TOKENS = int(env_float("FETCH_TOKENS", 4000))  # 1ページから読む量
+SEARCH_CHARS = int(env_float("SEARCH_CHARS", 2500))  # 検索結果1件から読む文字数。以後の調査で毎回読み直すので、費用に一番効く
+MAX_RESEARCH = env_float("MAX_USD_RESEARCH", 0.10)  # ここまで使ったら2巡目の調査はしない
 FORECAST_RESERVE = 0.5  # 調査で上限に達しても、予測だけは出せるように残す枠
 PLATFORM = os.getenv("PLATFORM") or "metaculus"  # metaculus か mantic
-MAX_QUESTION = env_float("MAX_USD_PER_QUESTION", 1.0)
+MAX_QUESTION = env_float("MAX_USD_PER_QUESTION", 0.6)
 MAX_RUN = env_float("MAX_USD_PER_RUN", 6.0)
-TEST_RUN_USD = 2.0  # 試運転1回の上限
+TEST_RUN_USD = 0.75  # 試運転1回の上限
 MAX_SEASON = env_float("MAX_USD_SEASON", 90.0)
 MIN_LEFT = env_float("MIN_USD_LEFT", 2.0)
 MAX_QUESTIONS = int(env_float("MAX_QUESTIONS_PER_RUN", 12))
@@ -119,7 +120,7 @@ class Router:
         }
         if search:
             body["tools"] = [
-                {"type": "openrouter:web_search", "parameters": {"engine": "exa", "max_results": 5}},
+                {"type": "openrouter:web_search", "parameters": {"engine": "exa", "max_results": 5, "max_characters": SEARCH_CHARS}},
                 {"type": "openrouter:web_fetch", "parameters": {"engine": "exa", "max_content_tokens": FETCH_TOKENS}},
             ]
             body["max_tool_calls"] = tool_calls
@@ -136,7 +137,9 @@ class Router:
                 self.run_usd += cost
                 spent.append(cost)
                 use = d.get("usage") or {}
-                log.info("内訳 %s %s %.3fドル 入力%s 出力%s", "調査" if search else "予測", model, cost, use.get("prompt_tokens"), use.get("completion_tokens"))
+                log.info("内訳 %s %s %.3fドル 入力%s（うち再利用%s） 出力%s（うち思考%s） 道具%s", "調査" if search else "予測", model, cost, use.get("prompt_tokens"),
+                         (use.get("prompt_tokens_details") or {}).get("cached_tokens"), use.get("completion_tokens"),
+                         (use.get("completion_tokens_details") or {}).get("reasoning_tokens"), use.get("server_tool_use") or use.get("server_tool_use_details"))
                 text = d["choices"][0]["message"].get("content") or ""
                 if not text.strip():
                     raise ValueError("空の返答")
@@ -242,6 +245,7 @@ class NakanoBot(FallTemplateBot2026):
         self.uniform_floor = uniform_floor  # 数値の予測に薄く全範囲を混ぜる割合（細かい目盛りの採点への備え）
         self._turn: dict[int, int] = {}
         self._talk: dict[int, list[dict]] = {}
+        self.notes: dict[int, str] = {}
 
     async def _run_individual_question(self, question):
         _spent.set([])
@@ -295,6 +299,7 @@ Then write the complete corrected notes, replacing the earlier version."""
                     break
                 talk.append({"role": "assistant", "content": notes})
         self._talk[id(question)] = talk
+        self.notes[id(question)] = notes
         return notes
 
     async def _make_prediction(self, question, research):
@@ -377,6 +382,7 @@ async def run(tournaments: list[str], armed: bool, limit: int = MAX_QUESTIONS) -
     todo = pick(questions, limit)
     if limit == TEST_QUESTIONS:
         router.max_run = min(router.max_run, TEST_RUN_USD)
+        bot._concurrency_limiter = asyncio.Semaphore(1)  # 試運転は1問ずつ調べ、上限の超過を小さくする
     reports = await bot.forecast_questions(todo, return_exceptions=True)
     ok = [r for r in reports if isinstance(r, ForecastReport)]
     bad = [r for r in reports if isinstance(r, BaseException)]
@@ -384,6 +390,8 @@ async def run(tournaments: list[str], armed: bool, limit: int = MAX_QUESTIONS) -
     if not armed:
         for r in ok:
             print("予測:", r.question.question_text[:90], "→", str(r.prediction)[:200])
+            print("記録:", len(bot.notes.get(id(r.question), "")), "字", len(set(re.findall(r"https?://[^\s)>\]]+", bot.notes.get(id(r.question), "")))), "URL\n", bot.notes.get(id(r.question), "")[:3500])
+            print("各予測:", re.findall(r"Probability:\s*[\d.]+%|Percentile (?:10|40|60|90):\s*\S+", r.explanation)[:24])
     for e in bad:
         print("失敗:", str(e)[:300])
     return 1 if bad else 0  # 失敗があれば実行を失敗扱いにし、GitHubから通知させる

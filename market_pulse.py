@@ -53,7 +53,7 @@ def yahoo(symbol: str) -> dict[date, tuple[float, float]]:
     zone = ZoneInfo(r["meta"].get("exchangeTimezoneName") or "America/New_York")
     out = {}
     for ts, c, h in zip(r["timestamp"], q["close"], q["high"]):
-        if c is not None:
+        if c is not None and c > 0:  # 原油は2020年4月にマイナスの日がある
             out[datetime.fromtimestamp(ts, zone).date()] = (float(c), float(h if h is not None else c))
     return out
 
@@ -236,6 +236,18 @@ def mass(cdf, k: int) -> float:
     return max(1e-9, full[k + 1] - full[k])
 
 
+def at(cdf, q, lo, hi, zero, bins) -> float:
+    return float(np.interp(q, cdf, grid(lo, hi, zero, bins)))
+
+
+def median(cdf, lo, hi, zero, bins) -> float:
+    return at(cdf, 0.5, lo, hi, zero, bins)
+
+
+def width80(cdf, lo, hi, zero, bins) -> str:
+    return f"{at(cdf, 0.1, lo, hi, zero, bins):.1f}〜{at(cdf, 0.9, lo, hi, zero, bins):.1f}"
+
+
 def uniform_cdf(open_lo, open_hi, bins=200) -> list[float]:
     return list(np.linspace(0.05 if open_lo else 0.0, 0.95 if open_hi else 1.0, bins + 1))
 
@@ -354,8 +366,8 @@ def backtest(slugs: list[str], token: str) -> None:
     for slug in slugs:
         rows, skipped = [], {}
         for title, label, q in questions(slug, token):
-            kind, res = kind_of(title), q.get("resolution")
-            if res in (None, "", "annulled", "ambiguous") or not kind:
+            kind = kind_of(title)
+            if not kind:
                 skipped[title[:46]] = skipped.get(title[:46], 0) + 1
                 continue
             close = datetime.fromisoformat((q.get("actual_close_time") or q["scheduled_close_time"]).replace("Z", "+00:00")).astimezone(NY)
@@ -368,17 +380,22 @@ def backtest(slugs: list[str], token: str) -> None:
             ol, oh, bins = q["open_lower_bound"], q["open_upper_bound"], q.get("inbound_outcome_count") or s.get("inbound_outcome_count") or 200
             asof = close.date() - timedelta(days=0 if close.hour >= 17 else 1)
             cdf = to_cdf(cdf_function(kind, data, asof, *per, params), lo, hi, zero, ol, oh, bins)
+            mine = outcome(kind, data, *per)
+            if mine is None:
+                skipped["結果なし " + label] = 1
+                continue
+            res = q.get("resolution") or str(mine)  # 公式の結果が見えない時は、値動きから計算した結果を使う
             k, base, cp = bucket(res, lo, hi, zero, bins), uniform_cdf(ol, oh, bins), last_community(q)
             g, c = gain(cdf, base, k), gain(cp, base, k) if cp and len(cp) == bins + 1 else None
-            mine = outcome(kind, data, *per)
             rows.append((kind, g, c))
-            print(f"{slug} {'/'.join(kind)} {label[:24]} 締切{close:%m-%d %H時} 実際{res} 手元{mine if mine is None else round(mine, 2)} 点{g:+.0f} みんな{'—' if c is None else f'{c:+.0f}'}")
+            print(f"{slug} {'/'.join(kind)} {label[:24]} 締切{close:%m-%d %H時} 結果{mine:.2f} 範囲{lo:g}〜{hi:g} 中央{median(cdf, lo, hi, zero, bins):.2f} 幅{width80(cdf, lo, hi, zero, bins)} 点{g:+.0f} みんな{'—' if c is None else f'{c:+.0f}'}")
         both = [(g, c) for _, g, c in rows if c is not None]
         print(f"== {slug}: {len(rows)}問 一様との差 合計{sum(r[1] for r in rows):+.0f} / みんなとの差 {sum(g - c for g, c in both):+.0f}（{len(both)}問）")
         for name in sorted({'/'.join(k) for k, _, _ in rows}):
             r = [(g, c) for k, g, c in rows if '/'.join(k) == name]
             print(f"   {name}: {len(r)}問 平均{np.mean([g for g, _ in r]):+.1f} みんな{np.mean([c for _, c in r if c is not None]) if any(c is not None for _, c in r) else float('nan'):+.1f}")
-        print("   対象外:", skipped)
+        inside = [g for _, g, _ in rows]
+        print(f"   点の内訳: 最低{min(inside, default=0):+.0f} 最高{max(inside, default=0):+.0f}", "対象外:", sum(skipped.values()), "問")
         grand += rows
     d = [g - c for _, g, c in grand if c is not None]
     if d:
